@@ -1,507 +1,483 @@
 import asyncio
+import html
+import logging
 import os
 import re
-import sqlite3
 import tempfile
-from datetime import datetime
-
+import uuid
+from urllib.parse import urlparse
+import httpx
 import yt_dlp
-from aiogram import Bot, Dispatcher, F, Router
-from aiogram.filters import Command, CommandStart
-from aiogram.fsm.context import FSMContext
-from aiogram.fsm.state import State, StatesGroup
-from aiogram.fsm.storage.memory import MemoryStorage
-from aiogram.types import (
-    CallbackQuery,
-    FSInputFile,
-    InlineKeyboardButton,
-    InlineKeyboardMarkup,
-    KeyboardButton,
-    Message,
-    ReplyKeyboardMarkup,
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.constants import ChatAction, ParseMode
+from telegram.ext import (
+    Application,
+    CallbackQueryHandler,
+    CommandHandler,
+    ContextTypes,
+    MessageHandler,
+    filters,
 )
 
-# ================= SOZLAMALAR =================
-BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
-ADMIN_IDS = {8425556930}
-DB_PATH = "bot_data.db"
-# ==============================================
+# ======================= SOZLAMALAR =======================
+BOT_TOKEN = os.getenv("BOT_TOKEN", "8681754645:AAGrChzCAdz7fiFCtQY_Cy5OQCDQFtFDb08")
+MAX_FILE_SIZE = 49 * 1024 * 1024          # Telegram bot API limiti ~50 MB
+MAX_STORED_ITEMS = 200                    # foydalanuvchi uchun saqlanadigan elementlar soni
+DEFAULT_LANG = "uz"
 
-router = Router()
-URL_PATTERN = re.compile(r"https?://\S+")
+logging.basicConfig(
+    format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
+    level=logging.INFO,
+)
+log = logging.getLogger("musicbot")
+
+URL_RE = re.compile(r"https?://\S+")
+MUSIC_HOSTS = (
+    "spotify.com", "spotify.link", "music.apple.com", "youtube.com", "youtu.be",
+    "music.youtube.com", "soundcloud.com", "deezer.com", "tidal.com",
+    "music.amazon.", "music.yandex.", "pandora.com",
+)
+PLATFORM_LABELS = {
+    "spotify": "Spotify",
+    "appleMusic": "Apple Music",
+    "youtube": "YouTube",
+    "youtubeMusic": "YouTube Music",
+    "deezer": "Deezer",
+    "tidal": "Tidal",
+    "amazonMusic": "Amazon Music",
+    "soundcloud": "SoundCloud",
+    "yandex": "Yandex Music",
+    "pandora": "Pandora",
+}
+
+# ======================= TARJIMALAR =======================
+TEXTS = {
+    "uz": {
+        "choose_lang": "🌐 Tilni tanlang:",
+        "lang_set": "✅ Til o'zgartirildi.",
+        "start": (
+            "Assalomu alaykum! 🎧\n\n"
+            "🔎 Qo'shiq nomini yozing — topib beraman.\n"
+            "🔗 Musiqa yoki video linkini yuboring — boshqa platformalardagi "
+            "linklarni topaman va yuklab beraman.\n\n"
+            "/language — tilni o'zgartirish"
+        ),
+        "help": (
+            "Qo'shiq nomi yoki link yuboring.\n"
+            "Spotify, Apple Music, YouTube, SoundCloud, Deezer va boshqa "
+            "platformalar qo'llab-quvvatlanadi.\n\n"
+            "/language — tilni o'zgartirish"
+        ),
+        "searching": "🔎 Qidirilmoqda...",
+        "not_found": "😔 Hech narsa topilmadi. Boshqacha nom bilan urinib ko'ring.",
+        "results": "🎶 Topilgan qo'shiqlar. Tanlang:",
+        "listen_on": "🎧 Boshqa platformalarda tinglash:",
+        "audio": "🎵 Audio",
+        "video": "🎬 Video",
+        "downloading": "⏳ Yuklanmoqda, biroz kuting...",
+        "too_large": "❌ Fayl 50 MB dan katta, yuborib bo'lmaydi.",
+        "error": "❌ Xatolik yuz berdi. Keyinroq urinib ko'ring.",
+        "expired": "⚠️ Bu tugma eskirgan. Qaytadan qidiring.",
+        "bad_link": "❌ Bu linkni qayta ishlab bo'lmadi.",
+    },
+    "ru": {
+        "choose_lang": "🌐 Выберите язык:",
+        "lang_set": "✅ Язык изменён.",
+        "start": (
+            "Здравствуйте! 🎧\n\n"
+            "🔎 Напишите название песни — я её найду.\n"
+            "🔗 Отправьте ссылку на музыку или видео — найду ссылки на других "
+            "платформах и помогу скачать.\n\n"
+            "/language — сменить язык"
+        ),
+        "help": (
+            "Отправьте название песни или ссылку.\n"
+            "Поддерживаются Spotify, Apple Music, YouTube, SoundCloud, Deezer "
+            "и другие платформы.\n\n"
+            "/language — сменить язык"
+        ),
+        "searching": "🔎 Поиск...",
+        "not_found": "😔 Ничего не найдено. Попробуйте другое название.",
+        "results": "🎶 Найденные песни. Выберите:",
+        "listen_on": "🎧 Слушать на других платформах:",
+        "audio": "🎵 Аудио",
+        "video": "🎬 Видео",
+        "downloading": "⏳ Загрузка, подождите...",
+        "too_large": "❌ Файл больше 50 МБ, отправить невозможно.",
+        "error": "❌ Произошла ошибка. Попробуйте позже.",
+        "expired": "⚠️ Кнопка устарела. Выполните поиск заново.",
+        "bad_link": "❌ Не удалось обработать эту ссылку.",
+    },
+    "en": {
+        "choose_lang": "🌐 Choose your language:",
+        "lang_set": "✅ Language changed.",
+        "start": (
+            "Hello! 🎧\n\n"
+            "🔎 Type a song name and I'll find it.\n"
+            "🔗 Send a music or video link — I'll find it on other platforms "
+            "and help you download it.\n\n"
+            "/language — change language"
+        ),
+        "help": (
+            "Send a song name or a link.\n"
+            "Supported: Spotify, Apple Music, YouTube, SoundCloud, Deezer and more.\n\n"
+            "/language — change language"
+        ),
+        "searching": "🔎 Searching...",
+        "not_found": "😔 Nothing found. Try a different name.",
+        "results": "🎶 Search results. Choose one:",
+        "listen_on": "🎧 Listen on other platforms:",
+        "audio": "🎵 Audio",
+        "video": "🎬 Video",
+        "downloading": "⏳ Downloading, please wait...",
+        "too_large": "❌ File is larger than 50 MB and cannot be sent.",
+        "error": "❌ Something went wrong. Please try again later.",
+        "expired": "⚠️ This button has expired. Please search again.",
+        "bad_link": "❌ Could not process this link.",
+    },
+}
 
 
-# ================= MA'LUMOTLAR BAZASI =================
-def init_db() -> None:
-    with sqlite3.connect(DB_PATH) as conn:
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS users (
-                user_id INTEGER PRIMARY KEY,
-                full_name TEXT,
-                username TEXT,
-                joined_at TEXT,
-                downloads_count INTEGER DEFAULT 0
+def get_lang(context: ContextTypes.DEFAULT_TYPE) -> str:
+    return context.user_data.get("lang", DEFAULT_LANG)
+
+
+def T(context: ContextTypes.DEFAULT_TYPE) -> dict:
+    return TEXTS[get_lang(context)]
+
+
+# ======================= API YORDAMCHILARI =======================
+async def search_itunes(query: str) -> list[dict]:
+    async with httpx.AsyncClient(timeout=15) as client:
+        r = await client.get(
+            "https://itunes.apple.com/search",
+            params={"term": query, "media": "music", "entity": "song", "limit": 5},
+        )
+        r.raise_for_status()
+        return r.json().get("results", [])
+
+
+async def fetch_links(page_url: str) -> dict | None:
+    """Odesli (song.link) orqali boshqa platformalardagi linklarni oladi."""
+    try:
+        async with httpx.AsyncClient(timeout=15) as client:
+            r = await client.get(
+                "https://api.song.link/v1-alpha.1/links",
+                params={"url": page_url},
             )
-            """
-        )
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS channels (
-                channel_id TEXT PRIMARY KEY,
-                title TEXT,
-                invite_link TEXT
-            )
-            """
-        )
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS stats (
-                id INTEGER PRIMARY KEY CHECK (id = 1),
-                total_downloads INTEGER DEFAULT 0
-            )
-            """
-        )
-        conn.execute("INSERT OR IGNORE INTO stats (id, total_downloads) VALUES (1, 0)")
-        conn.commit()
+            if r.status_code != 200:
+                return None
+            return r.json()
+    except httpx.HTTPError as e:
+        log.warning("Odesli xatosi: %s", e)
+        return None
 
 
-def register_user(user_id: int, full_name: str, username: str | None) -> None:
-    with sqlite3.connect(DB_PATH) as conn:
-        conn.execute(
-            """
-            INSERT OR IGNORE INTO users (user_id, full_name, username, joined_at)
-            VALUES (?, ?, ?, ?)
-            """,
-            (user_id, full_name, username or "", datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
-        )
-        conn.commit()
-
-
-def increment_download(user_id: int) -> None:
-    with sqlite3.connect(DB_PATH) as conn:
-        conn.execute(
-            "UPDATE users SET downloads_count = downloads_count + 1 WHERE user_id = ?",
-            (user_id,),
-        )
-        conn.execute("UPDATE stats SET total_downloads = total_downloads + 1 WHERE id = 1")
-        conn.commit()
-
-
-def get_stats() -> tuple[int, int, int]:
-    with sqlite3.connect(DB_PATH) as conn:
-        total_users = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
-        total_downloads = conn.execute("SELECT total_downloads FROM stats WHERE id = 1").fetchone()[0]
-        total_channels = conn.execute("SELECT COUNT(*) FROM channels").fetchone()[0]
-    return total_users, total_downloads, total_channels
-
-
-def get_all_users() -> list[int]:
-    with sqlite3.connect(DB_PATH) as conn:
-        rows = conn.execute("SELECT user_id FROM users").fetchall()
-    return [row[0] for row in rows]
-
-
-def get_channels() -> list[tuple[str, str, str]]:
-    with sqlite3.connect(DB_PATH) as conn:
-        return conn.execute("SELECT channel_id, title, invite_link FROM channels").fetchall()
-
-
-def add_channel(channel_id: str, title: str, invite_link: str) -> None:
-    with sqlite3.connect(DB_PATH) as conn:
-        conn.execute(
-            "INSERT OR REPLACE INTO channels (channel_id, title, invite_link) VALUES (?, ?, ?)",
-            (channel_id, title, invite_link),
-        )
-        conn.commit()
-
-
-def remove_channel(channel_id: str) -> None:
-    with sqlite3.connect(DB_PATH) as conn:
-        conn.execute("DELETE FROM channels WHERE channel_id = ?", (channel_id,))
-        conn.commit()
-
-
-# ================= MAJBURIY OBUNA TEKSHIRUVI =================
-async def check_subscriptions(bot: Bot, user_id: int) -> list[tuple[str, str, str]]:
-    if user_id in ADMIN_IDS:
+def parse_links(data: dict | None) -> list[tuple[str, str]]:
+    if not data:
         return []
-    channels = get_channels()
-    not_subscribed = []
-    for ch_id, title, link in channels:
-        try:
-            member = await bot.get_chat_member(chat_id=ch_id, user_id=user_id)
-            if member.status in ("left", "kicked"):
-                not_subscribed.append((ch_id, title, link))
-        except Exception:
-            # Agar bot kanalda admin bo'lmasa yoki kanal topilmasa o'tkazib yuboradi
-            continue
-    return not_subscribed
+    result = []
+    for key, val in data.get("linksByPlatform", {}).items():
+        if key in PLATFORM_LABELS and val.get("url"):
+            result.append((PLATFORM_LABELS[key], val["url"]))
+    return result
 
 
-def subscription_keyboard(channels: list[tuple[str, str, str]]) -> InlineKeyboardMarkup:
-    buttons = [
-        [InlineKeyboardButton(text=f"➕ {title}", url=link)]
-        for _, title, link in channels
-    ]
-    buttons.append([InlineKeyboardButton(text="✅ Obunani tekshirish", callback_data="check_sub")])
-    return InlineKeyboardMarkup(inline_keyboard=buttons)
+# ======================= ELEMENTLARNI SAQLASH =======================
+def add_item(context: ContextTypes.DEFAULT_TYPE, item: dict) -> str:
+    """Callback_data 64 baytdan oshmasligi uchun elementni qisqa kalit bilan saqlaydi."""
+    items = context.user_data.setdefault("items", {})
+    if len(items) >= MAX_STORED_ITEMS:
+        items.clear()
+    key = uuid.uuid4().hex[:8]
+    items[key] = item
+    return key
 
 
-# ================= ADMIN HOLATLARI VA KLAVIATURA =================
-class AdminStates(StatesGroup):
-    waiting_broadcast = State()
-    waiting_channel_id = State()
-    waiting_channel_link = State()
+def get_item(context: ContextTypes.DEFAULT_TYPE, key: str) -> dict | None:
+    return context.user_data.get("items", {}).get(key)
 
 
-def admin_keyboard() -> ReplyKeyboardMarkup:
-    return ReplyKeyboardMarkup(
-        keyboard=[
-            [KeyboardButton(text="📊 Statistika"), KeyboardButton(text="📢 Xabar yuborish")],
-            [KeyboardButton(text="➕ Kanal qo'shish"), KeyboardButton(text="📋 Kanallar ro'yxati")],
-            [KeyboardButton(text="🔙 Oddiy rejim")],
-        ],
-        resize_keyboard=True,
+# ======================= LINK VA QIDIRUV =======================
+async def make_item_from_link(url: str) -> dict | None:
+    host = urlparse(url).netloc.lower()
+
+    # Musiqa bo'lmagan oddiy link (Instagram, TikTok va h.k.) — to'g'ridan-to'g'ri yuklash
+    if not any(h in host for h in MUSIC_HOSTS):
+        return {
+            "title": host or url,
+            "artist": "",
+            "page": None,
+            "dl": url,
+            "links": [],
+        }
+
+    data = await fetch_links(url)
+    if not data:
+        return None
+    entity = data.get("entitiesByUniqueId", {}).get(data.get("entityUniqueId"), {})
+    title = entity.get("title", "")
+    artist = entity.get("artistName", "")
+    is_youtube = "youtube" in host or "youtu.be" in host
+
+    if not title and not is_youtube:
+        return None
+
+    dl = url if is_youtube else f"ytsearch1:{artist} - {title}"
+    return {
+        "title": title or url,
+        "artist": artist,
+        "page": data.get("pageUrl", url),
+        "dl": dl,
+        "links": parse_links(data),
+    }
+
+
+async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE, url: str) -> None:
+    t = T(context)
+    status = await update.message.reply_text(t["searching"])
+    item = await make_item_from_link(url)
+    await status.delete()
+
+    if not item:
+        await update.message.reply_text(t["bad_link"])
+        return
+
+    key = add_item(context, item)
+    await send_card(update.effective_chat.id, context, key)
+
+
+async def handle_search(update: Update, context: ContextTypes.DEFAULT_TYPE, query: str) -> None:
+    t = T(context)
+    status = await update.message.reply_text(t["searching"])
+    try:
+        results = await search_itunes(query)
+    except httpx.HTTPError as e:
+        log.warning("iTunes xatosi: %s", e)
+        await status.edit_text(t["error"])
+        return
+
+    await status.delete()
+    if not results:
+        await update.message.reply_text(t["not_found"])
+        return
+
+    buttons = []
+    for r in results:
+        artist = r.get("artistName", "")
+        title = r.get("trackName", "?")
+        item = {
+            "title": title,
+            "artist": artist,
+            "page": r.get("trackViewUrl"),
+            "dl": f"ytsearch1:{artist} - {title}",
+            "links": None,  # kartochka ochilganda yuklanadi
+        }
+        key = add_item(context, item)
+        label = f"{artist} — {title}"[:60]
+        buttons.append([InlineKeyboardButton(label, callback_data=f"c:{key}")])
+
+    await update.message.reply_text(t["results"], reply_markup=InlineKeyboardMarkup(buttons))
+
+
+# ======================= KARTOCHKA =======================
+def card_keyboard(key: str, context: ContextTypes.DEFAULT_TYPE) -> InlineKeyboardMarkup:
+    t = T(context)
+    return InlineKeyboardMarkup([[
+        InlineKeyboardButton(t["audio"], callback_data=f"a:{key}"),
+        InlineKeyboardButton(t["video"], callback_data=f"v:{key}"),
+    ]])
+
+
+def build_card_text(item: dict, t: dict) -> str:
+    head = f"🎵 <b>{html.escape(item['title'])}</b>"
+    if item.get("artist"):
+        head += f"\n👤 {html.escape(item['artist'])}"
+    links = item.get("links") or []
+    if not links:
+        return head
+    lines = [f'• <a href="{html.escape(url)}">{label}</a>' for label, url in links]
+    return f"{head}\n\n{t['listen_on']}\n" + "\n".join(lines)
+
+
+async def send_card(chat_id: int, context: ContextTypes.DEFAULT_TYPE, key: str) -> None:
+    t = T(context)
+    item = get_item(context, key)
+    if not item:
+        await context.bot.send_message(chat_id, t["expired"])
+        return
+
+    if item.get("links") is None:
+        data = await fetch_links(item["page"]) if item.get("page") else None
+        item["links"] = parse_links(data)
+
+    await context.bot.send_message(
+        chat_id,
+        build_card_text(item, t),
+        parse_mode=ParseMode.HTML,
+        reply_markup=card_keyboard(key, context),
+        disable_web_page_preview=True,
     )
 
 
-# ================= MEDIA YUKLASH VA QIDIRUV =================
-def search_songs(query: str, limit: int = 6) -> list[dict]:
-    ydl_opts = {
+# ======================= YUKLASH =======================
+def download_media(target: str, mode: str, out_dir: str) -> str:
+    """Sinxron yuklash. asyncio.to_thread orqali chaqiriladi."""
+    opts = {
         "quiet": True,
         "no_warnings": True,
-        "extract_flat": True,
+        "noplaylist": True,
+        "outtmpl": os.path.join(out_dir, "%(id)s.%(ext)s"),
+        "max_filesize": MAX_FILE_SIZE,
+        "socket_timeout": 30,
+        "retries": 2,
     }
-    results = []
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(f"ytsearch{limit}:{query} song audio", download=False)
-        for entry in info.get("entries") or []:
-            if not entry:
-                continue
-            results.append(
-                {
-                    "id": entry.get("id"),
-                    "title": entry.get("title") or "Noma'lum trek",
-                    "duration": entry.get("duration"),
-                }
-            )
-    return results
-
-
-def download_media(url: str, out_dir: str, audio_only: bool = False) -> str:
-    if audio_only:
-        ydl_opts = {
-            "quiet": True,
-            "no_warnings": True,
-            "format": "bestaudio/best",
-            "outtmpl": os.path.join(out_dir, "%(title).80s.%(ext)s"),
-            "postprocessors": [
-                {
-                    "key": "FFmpegExtractAudio",
-                    "preferredcodec": "mp3",
-                    "preferredquality": "192",
-                }
-            ],
-        }
+    if mode == "a":
+        opts["format"] = "bestaudio/best"
+        opts["postprocessors"] = [{
+            "key": "FFmpegExtractAudio",
+            "preferredcodec": "mp3",
+            "preferredquality": "192",
+        }]
+        ext = ".mp3"
     else:
-        ydl_opts = {
-            "quiet": True,
-            "no_warnings": True,
-            "format": "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
-            "outtmpl": os.path.join(out_dir, "%(title).80s.%(ext)s"),
-            "merge_output_format": "mp4",
-        }
+        opts["format"] = "bv*[height<=720][ext=mp4]+ba[ext=m4a]/b[height<=720]/b"
+        opts["merge_output_format"] = "mp4"
+        ext = ".mp4"
 
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(url, download=True)
-        filename = ydl.prepare_filename(info)
-        if audio_only:
-            base, _ = os.path.splitext(filename)
-            mp3_path = f"{base}.mp3"
-            if os.path.exists(mp3_path):
-                return mp3_path
-        return filename
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        ydl.extract_info(target, download=True)
+
+    files = [os.path.join(out_dir, f) for f in os.listdir(out_dir) if f.endswith(ext)]
+    if not files:
+        raise RuntimeError("Yuklangan fayl topilmadi")
+    return max(files, key=os.path.getsize)
 
 
-# ================= ADMIN HANDLERLAR =================
-@router.message(Command("admin"))
-async def cmd_admin(message: Message, state: FSMContext) -> None:
-    if message.from_user.id not in ADMIN_IDS:
+async def download_and_send(q, context: ContextTypes.DEFAULT_TYPE, key: str, mode: str) -> None:
+    t = T(context)
+    item = get_item(context, key)
+    if not item:
+        await q.message.reply_text(t["expired"])
         return
-    await state.clear()
-    await message.answer(
-        "🛠 **Admin panelga xush kelibsiz!**\nKerakli bo'limni tanlang:",
-        reply_markup=admin_keyboard(),
-        parse_mode="Markdown",
-    )
 
+    chat_id = q.message.chat_id
+    status = await q.message.reply_text(t["downloading"])
+    action = ChatAction.UPLOAD_AUDIO if mode == "a" else ChatAction.UPLOAD_VIDEO
 
-@router.message(F.text == "🔙 Oddiy rejim")
-async def admin_exit(message: Message, state: FSMContext) -> None:
-    if message.from_user.id not in ADMIN_IDS:
-        return
-    await state.clear()
-    await message.answer(
-        "Oddiy foydalanuvchi rejimiga qaytdingiz. Link yoki qo'shiq nomini yuboring.",
-        reply_markup={"remove_keyboard": True},
-    )
-
-
-@router.message(F.text == "📊 Statistika")
-async def admin_stats(message: Message) -> None:
-    if message.from_user.id not in ADMIN_IDS:
-        return
-    users_count, downloads_count, channels_count = get_stats()
-    await message.answer(
-        f"📊 **Bot statistikasi:**\n\n"
-        f"👤 Jami foydalanuvchilar: **{users_count}** ta\n"
-        f"📥 Jami yuklamalar: **{downloads_count}** ta\n"
-        f"📢 Majburiy obuna kanallari: **{channels_count}** ta",
-        parse_mode="Markdown",
-    )
-
-
-@router.message(F.text == "📢 Xabar yuborish")
-async def admin_broadcast_start(message: Message, state: FSMContext) -> None:
-    if message.from_user.id not in ADMIN_IDS:
-        return
-    await state.set_state(AdminStates.waiting_broadcast)
-    await message.answer(
-        "Barcha foydalanuvchilarga yuboriladigan xabarni (matn, rasm yoki video) yuboring.\n"
-        "Bekor qilish uchun /cancel yozing."
-    )
-
-
-@router.message(Command("cancel"))
-async def cancel_action(message: Message, state: FSMContext) -> None:
-    if message.from_user.id not in ADMIN_IDS:
-        return
-    await state.clear()
-    await message.answer("Amal bekor qilindi.", reply_markup=admin_keyboard())
-
-
-@router.message(AdminStates.waiting_broadcast)
-async def admin_broadcast_send(message: Message, state: FSMContext) -> None:
-    if message.from_user.id not in ADMIN_IDS:
-        return
-    await state.clear()
-    users = get_all_users()
-    sent, failed = 0, 0
-    status = await message.answer(f"Xabar yuborilmoqda (0/{len(users)})...")
-
-    for uid in users:
-        try:
-            await message.copy_to(chat_id=uid)
-            sent += 1
-        except Exception:
-            failed += 1
-        await asyncio.sleep(0.05)
-
-    await status.edit_text(
-        f"✅ Xabar yuborish yakunlandi!\n\n"
-        f"✔️ Yuborildi: {sent}\n"
-        f"❌ Yuborilmadi (bloklagan): {failed}"
-    )
-
-
-@router.message(F.text == "➕ Kanal qo'shish")
-async def admin_add_channel_start(message: Message, state: FSMContext) -> None:
-    if message.from_user.id not in ADMIN_IDS:
-        return
-    await state.set_state(AdminStates.waiting_channel_id)
-    await message.answer(
-        "Kanal username'ni (masalan: `@kanal_nomi`) yoki ID raqamini (masalan: `-1001234567890`) yuboring.\n"
-        "⚠️ Eslatma: Bot ushbu kanalda **admin** bo'lishi shart!\n"
-        "Bekor qilish uchun /cancel yozing.",
-        parse_mode="Markdown",
-    )
-
-
-@router.message(AdminStates.waiting_channel_id)
-async def admin_add_channel_id(message: Message, state: FSMContext, bot: Bot) -> None:
-    if message.from_user.id not in ADMIN_IDS:
-        return
-    ch_id = message.text.strip()
     try:
-        chat = await bot.get_chat(ch_id)
-        await state.update_data(channel_id=str(chat.id), title=chat.title or ch_id)
-        await state.set_state(AdminStates.waiting_channel_link)
-        await message.answer(
-            f"Kanal topildi: **{chat.title}**\n"
-            f"Endi foydalanuvchilar kirishi uchun taklif havolasini (link) yuboring (masalan: `https://t.me/kanal_nomi`):",
-            parse_mode="Markdown",
-        )
-    except Exception as exc:
-        await message.answer(
-            f"❌ Kanalni tekshirishda xatolik: {exc}\n"
-            f"Bot kanalga admin qilinganini tekshirib, qaytadan yuboring:"
-        )
+        with tempfile.TemporaryDirectory() as tmp:
+            await context.bot.send_chat_action(chat_id, action)
+            path = await asyncio.to_thread(download_media, item["dl"], mode, tmp)
 
+            if os.path.getsize(path) > MAX_FILE_SIZE:
+                await q.message.reply_text(t["too_large"])
+                return
 
-@router.message(AdminStates.waiting_channel_link)
-async def admin_add_channel_link(message: Message, state: FSMContext) -> None:
-    if message.from_user.id not in ADMIN_IDS:
-        return
-    link = message.text.strip()
-    if not link.startswith("http"):
-        await message.answer("Iltimos, to'g'ri havola (`https://t.me/...`) yuboring:")
-        return
-    data = await state.get_data()
-    add_channel(data["channel_id"], data["title"], link)
-    await state.clear()
-    await message.answer(
-        f"✅ Kanal muvaffaqiyatli qo'shildi: **{data['title']}**",
-        reply_markup=admin_keyboard(),
-        parse_mode="Markdown",
-    )
-
-
-@router.message(F.text == "📋 Kanallar ro'yxati")
-async def admin_list_channels(message: Message) -> None:
-    if message.from_user.id not in ADMIN_IDS:
-        return
-    channels = get_channels()
-    if not channels:
-        await message.answer("Hozircha majburiy obuna kanallari qo'shilmagan.")
-        return
-    buttons = [
-        [InlineKeyboardButton(text=f"❌ O'chirish: {title}", callback_data=f"del_ch:{ch_id}")]
-        for ch_id, title, _ in channels
-    ]
-    await message.answer(
-        "📋 **Majburiy obuna kanallari:**\nO'chirish uchun tugmani bosing:",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
-        parse_mode="Markdown",
-    )
-
-
-@router.callback_query(F.data.startswith("del_ch:"))
-async def admin_delete_channel(callback: CallbackQuery) -> None:
-    if callback.from_user.id not in ADMIN_IDS:
-        return
-    ch_id = callback.data.split(":", 1)[1]
-    remove_channel(ch_id)
-    await callback.answer("Kanal o'chirildi!")
-    await callback.message.edit_text("✅ Kanal ro'yxatdan o'chirildi.")
-
-
-# ================= ASOSIY FOYDALANUVCHI HANDLERLARI =================
-@router.message(CommandStart())
-async def cmd_start(message: Message, bot: Bot) -> None:
-    register_user(message.from_user.id, message.from_user.full_name, message.from_user.username)
-    missing = await check_subscriptions(bot, message.from_user.id)
-    if missing:
-        await message.answer(
-            "Botdan foydalanish uchun quyidagi kanallarga obuna bo'ling:",
-            reply_markup=subscription_keyboard(missing),
-        )
-        return
-
-    admin_hint = "\n\n🛠 Admin panelga kirish: /admin" if message.from_user.id in ADMIN_IDS else ""
-    await message.answer(
-        "Salom! Menga quyidagilardan birini yuboring:\n"
-        "1. **Instagram / TikTok / YouTube** linki — video yoki audioni yuklab beraman.\n"
-        "2. **Qo'shiq nomi yoki so'z parchasi** — mos musiqalarni topib beraman."
-        + admin_hint,
-        parse_mode="Markdown",
-    )
-
-
-@router.callback_query(F.data == "check_sub")
-async def on_check_sub(callback: CallbackQuery, bot: Bot) -> None:
-    missing = await check_subscriptions(bot, callback.from_user.id)
-    if missing:
-        await callback.answer("❌ Hali barcha kanallarga obuna bo'lmadingiz!", show_alert=True)
-        return
-    await callback.answer("✅ Obuna tasdiqlandi!")
-    await callback.message.edit_text(
-        "Rahmat! Endi link yoki qo'shiq nomini yuborishingiz mumkin."
-    )
-
-
-@router.message(F.text)
-async def handle_text(message: Message, bot: Bot) -> None:
-    register_user(message.from_user.id, message.from_user.full_name, message.from_user.username)
-    missing = await check_subscriptions(bot, message.from_user.id)
-    if missing:
-        await message.answer(
-            "Botdan foydalanish uchun quyidagi kanallarga obuna bo'ling:",
-            reply_markup=subscription_keyboard(missing),
-        )
-        return
-
-    text = message.text.strip()
-    url_match = URL_PATTERN.search(text)
-
-    # 1. Link orqali yuklash
-    if url_match:
-        url = url_match.group(0)
-        status_msg = await message.answer("⏳ Link tekshirilmoqda va yuklanmoqda...")
-        try:
-            with tempfile.TemporaryDirectory() as tmp_dir:
-                file_path = await asyncio.to_thread(download_media, url, tmp_dir, False)
-                media_file = FSInputFile(file_path)
-                if file_path.lower().endswith(".mp3"):
-                    await message.answer_audio(media_file)
+            with open(path, "rb") as f:
+                if mode == "a":
+                    await context.bot.send_audio(
+                        chat_id,
+                        audio=f,
+                        title=item["title"][:64],
+                        performer=(item.get("artist") or None),
+                        read_timeout=120,
+                        write_timeout=300,
+                    )
                 else:
-                    await message.answer_video(media_file)
-            increment_download(message.from_user.id)
-            await status_msg.delete()
-        except Exception as exc:
-            await status_msg.edit_text(f"❌ Yuklashda xatolik yuz berdi: {exc}")
+                    await context.bot.send_video(
+                        chat_id,
+                        video=f,
+                        caption=item["title"][:1000],
+                        supports_streaming=True,
+                        read_timeout=120,
+                        write_timeout=300,
+                    )
+    except Exception:
+        log.exception("Yuklashda xatolik: %s", item.get("dl"))
+        await q.message.reply_text(t["error"])
+    finally:
+        await status.delete()
+
+
+# ======================= HANDLERLAR =======================
+def language_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([[
+        InlineKeyboardButton("🇺🇿 O'zbekcha", callback_data="lang:uz"),
+        InlineKeyboardButton("🇷🇺 Русский", callback_data="lang:ru"),
+        InlineKeyboardButton("🇬🇧 English", callback_data="lang:en"),
+    ]])
+
+
+async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if "lang" not in context.user_data:
+        await update.message.reply_text(TEXTS[DEFAULT_LANG]["choose_lang"], reply_markup=language_keyboard())
         return
-
-    # 2. Qo'shiq nomi yoki parcha bo'yicha qidirish
-    status_msg = await message.answer("🔍 Qidirilmoqda...")
-    try:
-        tracks = await asyncio.to_thread(search_songs, text, 6)
-        if not tracks:
-            await status_msg.edit_text("Hech narsa topilmadi. Boshqa so'z yoki nom yozib ko'ring.")
-            return
-
-        buttons = []
-        for idx, track in enumerate(tracks, start=1):
-            dur = track["duration"]
-            dur_str = f" ({int(dur // 60)}:{int(dur % 60):02d})" if dur else ""
-            label = f"{idx}. {track['title'][:45]}{dur_str}"
-            buttons.append(
-                [InlineKeyboardButton(text=label, callback_data=f"dl_audio:{track['id']}")]
-            )
-
-        await status_msg.edit_text(
-            f"🎵 «{text}» bo'yicha topilgan natijalar — keraklisini tanlang:",
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
-        )
-    except Exception as exc:
-        await status_msg.edit_text(f"❌ Qidiruvda xatolik: {exc}")
+    await update.message.reply_text(T(context)["start"])
 
 
-@router.callback_query(F.data.startswith("dl_audio:"))
-async def on_select_track(callback: CallbackQuery) -> None:
-    video_id = callback.data.split(":", 1)[1]
-    url = f"https://www.youtube.com/watch?v={video_id}"
-    await callback.answer("Audio tayyorlanmoqda...")
-    wait_msg = await callback.message.answer("⏳ Musiqa yuklanmoqda, biroz kuting...")
-
-    try:
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            mp3_path = await asyncio.to_thread(download_media, url, tmp_dir, True)
-            await callback.message.answer_audio(FSInputFile(mp3_path))
-        increment_download(callback.from_user.id)
-        await wait_msg.delete()
-    except Exception as exc:
-        await wait_msg.edit_text(f"❌ Audioni yuborishda xatolik: {exc}")
+async def language_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await update.message.reply_text(T(context)["choose_lang"], reply_markup=language_keyboard())
 
 
-async def main() -> None:
-    init_db()
-    bot = Bot(token=BOT_TOKEN)
-    dp = Dispatcher(storage=MemoryStorage())
-    dp.include_router(router)
-    print("Bot ishga tushdi...")
-    await dp.start_polling(bot)
+async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await update.message.reply_text(T(context)["help"])
+
+
+async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    text = (update.message.text or "").strip()
+    if not text:
+        return
+    match = URL_RE.search(text)
+    if match:
+        await handle_link(update, context, match.group(0))
+    else:
+        await handle_search(update, context, text)
+
+
+async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    q = update.callback_query
+    await q.answer()
+    action, _, value = q.data.partition(":")
+    
+    if action == "lang":
+        context.user_data["lang"] = value
+        await q.message.reply_text(TEXTS[value]["lang_set"])
+        await q.message.reply_text(TEXTS[value]["start"])
+    elif action == "c":
+        await send_card(q.message.chat_id, context, value)
+    elif action in ("a", "v"):
+        await download_and_send(q, context, value, action)
+
+
+async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+    log.error("Kutilmagan xatolik", exc_info=context.error)
+
+
+# ======================= ISHGA TUSHIRISH =======================
+def main() -> None:
+    if BOT_TOKEN.startswith("BU_YERGA"):
+        raise SystemExit("BOT_TOKEN ni o'rnating: export BOT_TOKEN='...'")
+
+    app = (
+        Application.builder()
+        .token(BOT_TOKEN)
+        .connect_timeout(30)
+        .read_timeout(120)
+        .write_timeout(300)
+        .build()
+    )
+
+    app.add_handler(CommandHandler("start", start_cmd))
+    app.add_handler(CommandHandler("help", help_cmd))
+    app.add_handler(CommandHandler("language", language_cmd))
+    app.add_handler(CallbackQueryHandler(on_callback))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
+    app.add_error_handler(on_error)
+
+    log.info("Bot ishga tushdi...")
+    app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    main()
