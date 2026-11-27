@@ -20,7 +20,7 @@ from telegram.ext import (
 )
 
 # ======================= SOZLAMALAR =======================
-BOT_TOKEN = os.getenv("BOT_TOKEN", "8681754645:AAGrChzCAdz7fiFCtQY_Cy5OQCDQFtFDb08")
+BOT_TOKEN = os.getenv("BOT_TOKEN", "8681754645:AAFCI90rHolQssGNpjWCIcC2H14WvS7Za6o")
 MAX_FILE_SIZE = 49 * 1024 * 1024          # Telegram bot API limiti ~50 MB
 MAX_STORED_ITEMS = 200                    # foydalanuvchi uchun saqlanadigan elementlar soni
 DEFAULT_LANG = "uz"
